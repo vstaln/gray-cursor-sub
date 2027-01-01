@@ -8,15 +8,40 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod parts;
+mod subs;
+
 use cursor_sub::{accounts, driver::CursorDriver, models, sdk, setup, usage};
+
+/// The name people installed this under, and the key of its part switches.
+const NAME: &str = "cursor";
+
+/// Plugins folded into this one, each under the name it had on its own.
+const PARTS: &[parts::Part] = &[
+    parts::Part {
+        name: "grok",
+        default: false,
+        description: "models from the Grok CLI",
+    },
+    parts::Part {
+        name: "copilot",
+        default: false,
+        description: "models from the GitHub Copilot CLI",
+    },
+    parts::Part {
+        name: "cline",
+        default: false,
+        description: "models from the Cline CLI",
+    },
+];
 
 const PROVIDER_ID: &str = "cursor";
 const AUTH_CLI: &str = "cursor-login";
 const AUTH_KEY: &str = "cursor-api-key";
 const TOKEN_PREFIX: &str = "cursor-sub-";
 
-fn manifest() -> Value {
-    json!({
+fn manifest(parts: &parts::Parts) -> Value {
+    let mut manifest = json!({
         "name": "cursor-sub",
         "display_name": "Cursor",
         "version": env!("CARGO_PKG_VERSION"),
@@ -41,7 +66,12 @@ fn manifest() -> Value {
         }],
         "commands": ["/cursor"],
         "command_descriptions": {"/cursor": "switch to Cursor models"},
-    })
+        "parts": parts.manifest(PARTS),
+    });
+    for sub in PARTS.iter().filter(|p| parts.on(p.name)) {
+        subs::add_to_manifest(&mut manifest, &subs::manifest(sub.name));
+    }
+    manifest
 }
 
 // ---------- errors ----------
@@ -558,6 +588,7 @@ fn command_run(params: &Value) -> Result<Value, RpcError> {
 // ---------- sidecar loop ----------
 
 fn dispatch(
+    parts: &parts::Parts,
     method: &str,
     params: &Value,
     ops: &Ops,
@@ -565,7 +596,7 @@ fn dispatch(
     sdk_pool: &Arc<sdk::Pool>,
 ) -> Result<Value, RpcError> {
     match method {
-        "plugin/manifest" => Ok(manifest()),
+        "plugin/manifest" => Ok(manifest(parts)),
         "provider/auth/start" => auth_start(ops, params),
         "provider/auth/poll" => auth_poll(ops, params),
         "provider/auth/cancel" => auth_cancel(ops, params),
@@ -592,9 +623,27 @@ fn write_response(out: &mut impl Write, id: Value, outcome: Result<Value, RpcErr
 }
 
 fn main() {
+    let parts = parts::Parts::load(NAME, PARTS);
     match std::env::args().nth(1).as_deref() {
         Some("manifest") => {
-            println!("{}", manifest());
+            println!("{}", manifest(&parts));
+            return;
+        }
+        // `gray copilot status` reaches the merged plugin with the part's
+        // name in front. Copilot is the only one with commands of its own.
+        Some("copilot") if parts.on("copilot") => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            if args.first().map(String::as_str) == Some("manifest") {
+                println!("{}", cursor_sub::copilot::manifest());
+                return;
+            }
+            match cursor_sub::copilot::run_cli(&args) {
+                Ok(text) => println!("{text}"),
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                }
+            }
             return;
         }
         // `gray cursor-sub account …`: the multi-account pool — `add`
@@ -621,9 +670,8 @@ fn main() {
     let ops: Ops = Arc::new(Mutex::new(HashMap::new()));
     let intents: Intents = Default::default();
     let sdk_pool = Arc::new(sdk::Pool::default());
+    let subs = subs::Subs::start(PARTS.iter().map(|p| p.name).filter(|n| parts.on(n)));
     let stdin = std::io::stdin();
-    let stdout = std::io::stdout();
-    let mut out = stdout.lock();
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
         let line = line.trim();
@@ -640,13 +688,50 @@ fn main() {
             .unwrap_or_default()
             .to_string();
         let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
-        let result = dispatch(&method, &params, &ops, &intents, &sdk_pool);
-        if !id.is_null() && !write_response(&mut out, id, result) {
+        // Each folded plugin answers from its own thread, as it did from its
+        // own process: a slow CLI never holds up the others.
+        let Some(params) = subs.send(&id, &method, params) else {
+            continue;
+        };
+        let result = dispatch(&parts, &method, &params, &ops, &intents, &sdk_pool);
+        if !id.is_null() && !write_response(&mut std::io::stdout().lock(), id, result) {
             break;
         }
         if method == "plugin/shutdown" {
             break;
         }
     }
+    subs.close();
     sdk_pool.close();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn someone_with_only_cursor_sees_nothing_new() {
+        let m = manifest(&parts::Parts::with(&[]));
+        assert_eq!(m["providers"].as_array().unwrap().len(), 1);
+        assert_eq!(m["commands"], json!(["/cursor"]));
+        assert!(PARTS.iter().all(|p| !p.default));
+        assert!(m.get("subcommands").is_none());
+    }
+
+    #[test]
+    fn a_folded_plugin_keeps_its_provider_sign_in_and_command() {
+        for (part, method) in [
+            ("grok", "grok-login"),
+            ("copilot", "copilot-cli-login"),
+            ("cline", "cline-login"),
+        ] {
+            let m = manifest(&parts::Parts::with(&[part]));
+            let added = &m["providers"][1];
+            assert_eq!(added["id"], part);
+            assert_eq!(added["auth_methods"][0]["id"], method);
+            assert_eq!(m["commands"], json!(["/cursor", format!("/{part}")]));
+            assert!(m["command_descriptions"]["/cursor"].is_string());
+            assert_eq!(m["name"], "cursor-sub");
+        }
+    }
 }
