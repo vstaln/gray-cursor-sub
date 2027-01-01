@@ -53,6 +53,40 @@ account (`fill_first`), or the least-used account when configured with
 `least_used`. `account use` pins an account when available. A 401 or 429 can cool
 that account and move the turn to the next one; other errors do not cool it.
 
+## Grok, Copilot and Cline
+
+The plugins that did the same for the Grok, GitHub Copilot and Cline CLIs are
+parts of this one. They are off until you turn them on:
+
+```sh
+gray plugin enable cursor/grok       # needs `grok`; sign in with `grok login` or XAI_API_KEY
+gray plugin enable cursor/copilot    # needs `copilot`; sign in with `copilot login`
+gray plugin enable cursor/cline      # needs `cline`; sign in with `cline auth`
+```
+
+Each keeps its own provider, sign-in, command (`/grok`, `/copilot`, `/cline`)
+and settings, and runs on its own thread, so a slow CLI never holds up the
+others.
+
+Copilot goes through the official CLI only: the plugin reads no GitHub token,
+calls no internal Copilot address, and turns the CLI's own tools off. The tests
+use a stand-in for that CLI, so check `gray copilot status` and
+`gray copilot models` against the real one before you rely on it. Versions of
+the old Copilot plugin before 0.1.1 stored a token in
+`~/.gray/copilot/config.json`; nothing reads it now, and `/copilot status` tells
+you when it is still there.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `GRAY_GROK_SUB_COMMAND` | `grok` on `PATH` | Grok CLI override |
+| `GRAY_GROK_SUB_PERMISSION` | unset | `approval-required` passes `--permission-mode default` |
+| `GRAY_COPILOT_SUB_COMMAND` | `copilot` on `PATH` | Copilot CLI override |
+| `GRAY_COPILOT_SUB_MODELS` | unset | Model ids, separated by commas, used when the CLI reports none |
+| `GRAY_CLINE_SUB_COMMAND` | `cline` on `PATH` | Cline CLI override |
+| `GRAY_CLINE_SUB_MODE` | `act` | `plan` (read-only) or `act` |
+| `GRAY_CLINE_SUB_MODELS` | unset | Model list used when discovery fails |
+| `GRAY_CLINE_SUB_DATA_DIR` | CLI default | Cline data directory |
+
 ## Environment
 
 | Variable | Default | Meaning |
