@@ -8,8 +8,9 @@
 //! `AGENT_CLI_CREDENTIAL_STORE=file` forces `~/.cursor/auth.json`. An
 //! "account" here is one staged HOME plus a label, persisted in
 //! `<gray home>/cursor-sub/accounts.json`. With no file (or an empty
-//! `accounts` list) the plugin serves the ambient login exactly as
-//! before — zero-config back-compat.
+//! `accounts` list) the plugin serves the computer's own logins: one
+//! entry for `grok` and one for an older `cursor-agent`, whichever are
+//! signed in. Turns only move between accounts of the same tool.
 //!
 //! Selection is per `provider/chat` turn: `fill_first` (the default)
 //! takes the first non-cooled account in file order; `least_used` takes
@@ -30,7 +31,8 @@ use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+
+use crate::setup::Cli;
 
 /// 401 TTL: a dead login, retried occasionally in case it healed.
 const COOL_401: u64 = 5 * 60;
@@ -45,9 +47,13 @@ const MAX_RESET: u64 = 8 * 24 * 3600;
 
 /// One credential home in the pool. `home` is the staged `$HOME` the
 /// spawned `cursor-agent` children get; health fields are write-through.
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct Account {
     pub label: String,
+    #[serde(default)]
+    pub cli: Cli,
+    /// Empty for the computer's own login.
+    #[serde(default)]
     pub home: PathBuf,
     #[serde(default)]
     pub email: Option<String>,
@@ -82,7 +88,8 @@ struct Store {
 /// spawned `cursor-agent` children get.
 pub struct Pick {
     pub label: String,
-    pub home: PathBuf,
+    pub cli: Cli,
+    pub env: Vec<(String, String)>,
 }
 
 fn now_secs() -> u64 {
@@ -131,7 +138,7 @@ fn homes_dir() -> Option<PathBuf> {
     state_dir().map(|d| d.join("homes"))
 }
 
-fn load() -> Store {
+fn read() -> Store {
     let Some(path) = file_path() else {
         return Store::default();
     };
@@ -139,6 +146,43 @@ fn load() -> Store {
         return Store::default();
     };
     serde_json::from_str(&text).unwrap_or_default()
+}
+
+/// The store, with the computer's own logins brought up to date while no
+/// account has a home of its own.
+fn load() -> Store {
+    let mut store = read();
+    if store
+        .accounts
+        .iter()
+        .any(|a| !a.home.as_os_str().is_empty())
+    {
+        return store;
+    }
+    let mut known = std::mem::take(&mut store.accounts);
+    let before = known.len();
+    for cli in [Cli::Grok, Cli::Cursor] {
+        let old = known.iter().position(|a| a.cli == cli);
+        let old = old.map(|at| known.swap_remove(at));
+        let Some(login) = cli.login(&[]) else {
+            continue;
+        };
+        let text = |key: &str| login[key].as_str().map(str::to_string);
+        store.accounts.push(Account {
+            email: text("email"),
+            tier: text("subscriptionTier"),
+            ..old.unwrap_or_else(|| Account {
+                label: cli.name().to_string(),
+                cli,
+                added_at: now_secs(),
+                ..Account::default()
+            })
+        });
+    }
+    if before + store.accounts.len() > 0 {
+        let _ = save(&store);
+    }
+    store
 }
 
 fn save(store: &Store) -> Result<(), String> {
@@ -205,14 +249,19 @@ pub fn home_env(home: &Path) -> Vec<(String, String)> {
     env
 }
 
+fn env_of(cli: Cli, home: &Path) -> Vec<(String, String)> {
+    let home = expand_home(home);
+    match cli {
+        _ if home.as_os_str().is_empty() => Vec::new(),
+        Cli::Grok => vec![("GROK_HOME".into(), home.to_string_lossy().into_owned())],
+        Cli::Cursor => home_env(&home),
+    }
+}
+
 /// The env the serving account's probes should run under: its staged
 /// home when a pool is configured, else nothing (ambient).
 pub fn serving_env() -> Vec<(String, String)> {
-    serving()
-        .ok()
-        .flatten()
-        .map(|p| home_env(&p.home))
-        .unwrap_or_default()
+    serving().ok().flatten().map(|p| p.env).unwrap_or_default()
 }
 
 fn cooled(a: &Account, now: u64) -> bool {
@@ -222,46 +271,40 @@ fn cooled(a: &Account, now: u64) -> bool {
 fn pick_of(a: &Account) -> Pick {
     Pick {
         label: a.label.clone(),
-        home: expand_home(&a.home),
+        cli: a.cli,
+        env: env_of(a.cli, &a.home),
     }
 }
 
 fn pick_from(store: &Store) -> Result<Option<Pick>, String> {
-    if store.accounts.is_empty() {
+    let pinned = store
+        .accounts
+        .iter()
+        .find(|a| store.selected.as_deref() == Some(a.label.as_str()));
+    let Some(lead) = pinned.or(store.accounts.first()) else {
         return Ok(None);
-    }
+    };
     let now = now_secs();
     // A usable pinned account always serves.
-    if let Some(sel) = store.selected.as_deref() {
-        if let Some(a) = store
-            .accounts
-            .iter()
-            .find(|a| a.label == sel && !cooled(a, now))
-        {
-            return Ok(Some(pick_of(a)));
-        }
+    if let Some(a) = pinned.filter(|a| !cooled(a, now)) {
+        return Ok(Some(pick_of(a)));
     }
+    let peers = || store.accounts.iter().filter(|a| a.cli == lead.cli);
+    let mut ready = peers().filter(|a| !cooled(a, now));
     let next = if store.strategy == "least_used" {
-        store
-            .accounts
-            .iter()
-            .filter(|a| !cooled(a, now))
-            .min_by_key(|a| a.last_used_at)
+        ready.min_by_key(|a| a.last_used_at)
     } else {
         // fill_first: file order is the priority order.
-        store.accounts.iter().find(|a| !cooled(a, now))
+        ready.next()
     };
     if let Some(a) = next {
         return Ok(Some(pick_of(a)));
     }
-    let soon = store
-        .accounts
-        .iter()
-        .min_by_key(|a| a.cooldown_until)
-        .expect("nonempty");
+    let soon = peers().min_by_key(|a| a.cooldown_until).expect("nonempty");
     Err(format!(
-        "all {} cursor accounts are cooling down; {} next at {}",
-        store.accounts.len(),
+        "all {} {} accounts are cooling down; {} next at {}",
+        peers().count(),
+        lead.cli.name(),
         soon.label,
         iso_timestamp(UNIX_EPOCH + Duration::from_secs(soon.cooldown_until)),
     ))
@@ -275,7 +318,7 @@ pub fn serving() -> Result<Option<Pick>, String> {
 
 /// Per-turn selection: resolve the serving account and record the use.
 pub fn pick() -> Result<Option<Pick>, String> {
-    let mut store = load();
+    let mut store = read();
     let Some(p) = pick_from(&store)? else {
         return Ok(None);
     };
@@ -289,7 +332,7 @@ pub fn pick() -> Result<Option<Pick>, String> {
 
 /// The turn this account served succeeded: clear any recorded failure.
 pub fn note_success(label: &str) {
-    let mut store = load();
+    let mut store = read();
     let Some(a) = store.accounts.iter_mut().find(|a| a.label == label) else {
         return;
     };
@@ -322,15 +365,17 @@ pub fn note_failure(label: &str, detail: &str) -> bool {
 }
 
 fn cool(label: &str, ttl: u64, detail: &str) {
-    let mut store = load();
-    let ttl = if store.accounts.len() == 1 {
+    let mut store = read();
+    let Some(at) = store.accounts.iter().position(|a| a.label == label) else {
+        return;
+    };
+    let cli = store.accounts[at].cli;
+    let ttl = if store.accounts.iter().filter(|a| a.cli == cli).count() == 1 {
         ttl.min(SOLE_CAP)
     } else {
         ttl.min(MAX_RESET)
     };
-    let Some(a) = store.accounts.iter_mut().find(|a| a.label == label) else {
-        return;
-    };
+    let a = &mut store.accounts[at];
     a.cooldown_until = now_secs() + ttl.max(1);
     a.last_error = Some(detail.chars().take(200).collect());
     let _ = save(&store);
@@ -614,16 +659,17 @@ fn iso_timestamp(t: SystemTime) -> String {
 // ---- `account` command ----------------------------------------------------
 
 const USAGE: &str = "\
-cursor-sub account — multiple Cursor logins behind one provider.
-  cursor-sub account add [--home <dir>] <label>   run `cursor-agent login` into a
-                                                  new credential home (or adopt
-                                                  an existing staged home)
+cursor-sub account — multiple Grok Build logins behind one provider.
+  cursor-sub account add [--home <dir>] <label>   run `grok login` into a new
+                                                  credential home (or adopt an
+                                                  existing one); `cursor-agent`
+                                                  where `grok` is not installed
   cursor-sub account list                          accounts + health
   cursor-sub account use <label>                   pin an account (use --clear to unpin)
   cursor-sub account remove [--keep] <label>       drop an account (+its managed home)
   cursor-sub account status                        which account serves now
 The file is <gray home>/cursor-sub/accounts.json; absent or empty
-`accounts` keeps the single ambient `cursor-agent` login.";
+`accounts` keeps the computer's own `grok` and `cursor-agent` logins.";
 
 /// `cursor-sub account …` (interactive: a real terminal) and `/cursor
 /// account …` (inside the sidecar — `add` can't drive a terminal login
@@ -653,24 +699,6 @@ fn valid_label(label: &str) -> Result<(), String> {
         .ok_or_else(|| format!("bad label {label:?}: 1-40 chars of [A-Za-z0-9_-]"))
 }
 
-/// The login a credential home currently holds: `(email, tier)` from
-/// `cursor-agent about` run under [`home_env`]. `userEmail` null means
-/// the home has no completed login.
-fn probe_login(home: &Path) -> Option<(String, String)> {
-    let about = crate::setup::about_env(&home_env(home))?;
-    let email = about
-        .get("userEmail")
-        .and_then(Value::as_str)
-        .filter(|e| !e.is_empty())?
-        .to_string();
-    let tier = about
-        .get("subscriptionTier")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    Some((email, tier))
-}
-
 fn cmd_add(args: &[String], interactive: bool) -> Result<String, String> {
     let mut home: Option<PathBuf> = None;
     let mut label: Option<String> = None;
@@ -695,7 +723,8 @@ fn cmd_add(args: &[String], interactive: bool) -> Result<String, String> {
     if store.accounts.iter().any(|a| a.label == label) {
         return Err(format!("account {label:?} already exists"));
     }
-    let binary = crate::setup::resolve_command().ok_or(crate::setup::INSTALL_HINT)?;
+    let cli = Cli::installed().ok_or(crate::setup::INSTALL_HINT)?;
+    let binary = cli.command().ok_or(crate::setup::INSTALL_HINT)?;
     let managed = home.is_none();
     let home = match home {
         Some(h) => h,
@@ -704,7 +733,7 @@ fn cmd_add(args: &[String], interactive: bool) -> Result<String, String> {
     if managed {
         if !interactive {
             return Err(
-                "account add runs `cursor-agent login`; use `gray cursor-sub account add <label>` in a terminal"
+                "account add opens a sign-in; use `gray cursor-sub account add <label>` in a terminal"
                     .into(),
             );
         }
@@ -717,58 +746,58 @@ fn cmd_add(args: &[String], interactive: bool) -> Result<String, String> {
         eprintln!("logging {label:?} into {} …", home.display());
         let status = std::process::Command::new(&binary)
             .arg("login")
-            .envs(home_env(&home))
+            .envs(env_of(cli, &home))
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
             .status()
-            .map_err(|e| format!("spawn cursor-agent login: {e}"))?;
+            .map_err(|e| format!("spawn {binary} login: {e}"))?;
         if !status.success() {
-            return Err(format!("`cursor-agent login` exited {status}"));
+            return Err(format!("the sign-in exited {status}"));
         }
     }
-    let Some((email, tier)) = probe_login(&home) else {
+    let Some(login) = cli.login(&env_of(cli, &home)) else {
         return Err(format!(
             "no login in {} — {}",
             home.display(),
             if managed {
-                "`cursor-agent login` did not complete"
+                "the sign-in did not complete"
             } else {
                 "adopt a directory that holds a real login"
             },
         ));
     };
+    let text = |key: &str| {
+        let said = login[key].as_str().filter(|s| !s.is_empty());
+        said.map(str::to_string)
+    };
+    let email = text("email");
     // Dedupe on the verified upstream identity only — a null email never
     // proves two homes are the same account.
     if let Some(dup) = store
         .accounts
         .iter()
-        .find(|a| a.email.as_deref() == Some(email.as_str()))
+        .find(|a| email.is_some() && a.email == email)
     {
         return Err(format!(
-            "that login is already registered as {:?} ({email})",
+            "that login is already registered as {:?}",
             dup.label
         ));
     }
     store.accounts.push(Account {
         label: label.clone(),
+        cli,
         home: home.clone(),
-        email: Some(email.clone()),
-        tier: if tier.is_empty() { None } else { Some(tier) },
+        email,
+        tier: text("subscriptionTier"),
         added_at: now_secs(),
-        cooldown_until: 0,
-        last_error: None,
-        request_count: 0,
-        last_used_at: 0,
+        ..Account::default()
     });
     if store.selected.is_none() {
         store.selected = Some(label.clone());
     }
     save(&store)?;
-    Ok(format!(
-        "account {label:?} added ({email}); home {}",
-        home.display()
-    ))
+    Ok(format!("account {label:?} added; home {}", home.display()))
 }
 
 fn cmd_use(args: &[String]) -> Result<String, String> {
@@ -811,6 +840,10 @@ fn cmd_remove(args: &[String]) -> Result<String, String> {
     let Some(i) = store.accounts.iter().position(|a| a.label == label) else {
         return Err(format!("no account {label:?}"));
     };
+    if store.accounts[i].home.as_os_str().is_empty() {
+        let bin = store.accounts[i].cli.command().unwrap_or_default();
+        return Err(format!("run `{bin} logout` to sign this computer out"));
+    }
     let acc = store.accounts.remove(i);
     if store.selected.as_deref() == Some(label.as_str()) {
         store.selected = None;
@@ -859,9 +892,7 @@ fn account_line(a: &Account, now: u64, selected: &Option<String>) -> String {
 fn cmd_list() -> Result<String, String> {
     let store = load();
     if store.accounts.is_empty() {
-        return Ok(
-            "no accounts configured — turns use the ambient `cursor-agent` login".to_string(),
-        );
+        return Ok("not signed in".to_string());
     }
     let now = now_secs();
     let mut out = format!("{} account(s):\n", store.accounts.len());
@@ -876,10 +907,10 @@ fn cmd_list() -> Result<String, String> {
 fn cmd_status() -> Result<String, String> {
     let store = load();
     if store.accounts.is_empty() {
-        return Ok("no accounts configured — serving the ambient `cursor-agent` login".to_string());
+        return Ok("not signed in".to_string());
     }
     let mut out = match pick_from(&store) {
-        Ok(Some(p)) => format!("serving account: {} (home {})\n", p.label, p.home.display()),
+        Ok(Some(p)) => format!("serving account: {}\n", p.label),
         Ok(None) => "serving account: (none)\n".to_string(),
         Err(e) => format!("serving account: {e}\n"),
     };
@@ -906,7 +937,7 @@ fn cmd_status() -> Result<String, String> {
 /// pool is configured.
 pub fn status_suffix() -> String {
     match serving() {
-        Ok(Some(p)) => format!("serving account: {} ({})", p.label, p.home.display()),
+        Ok(Some(p)) => format!("serving account: {}", p.label),
         Ok(None) => String::new(),
         Err(e) => e,
     }

@@ -1,25 +1,106 @@
 //! Binary resolution + credential probing for cursor-agent.
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 
-pub const INSTALL_HINT: &str = "Cursor CLI not found — install from cursor.com/cli";
+pub const INSTALL_HINT: &str = "Grok Build not found — install it from docs.grok.com/build";
 pub const LOGIN_HINT: &str =
-    "Cursor CLI not logged in — use `/cursor` to connect, or run `cursor-agent login`";
+    "Grok Build not logged in — use `/grok` to connect, or run `grok login`";
 pub const AUTH_METHOD_ID: &str = "cursor_login";
 
 const BINARY_ENV: &str = "GRAY_CURSOR_SUB_COMMAND";
+const GROK_BINARY_ENV: &str = "GRAY_GROK_SUB_COMMAND";
 const API_KEY_ENV: &str = "CURSOR_API_KEY";
 const ENDPOINT_ENV: &str = "CURSOR_API_ENDPOINT";
 
-pub fn resolve_command() -> Option<String> {
-    if let Ok(explicit) = std::env::var(BINARY_ENV) {
-        let explicit = explicit.trim().to_string();
-        if !explicit.is_empty() {
-            return Some(explicit);
+/// The tool behind a login. Cursor became Grok Build, whose installer also
+/// answers to `cursor-agent`; `Cursor` means the tool from before that.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Cli {
+    Grok,
+    #[default]
+    Cursor,
+}
+
+impl Cli {
+    pub fn name(self) -> &'static str {
+        match self {
+            Cli::Grok => "grok",
+            Cli::Cursor => "cursor",
         }
     }
-    which_on_path("cursor-agent")
+
+    pub fn command(self) -> Option<String> {
+        match self {
+            Cli::Grok => find(GROK_BINARY_ENV, "grok"),
+            Cli::Cursor => resolve_command().filter(|bin| !is_grok(bin)),
+        }
+    }
+
+    pub fn installed() -> Option<Cli> {
+        [Cli::Grok, Cli::Cursor]
+            .into_iter()
+            .find(|cli| cli.command().is_some())
+    }
+
+    /// Who is signed in, or None. Grok keeps its login in a file and names
+    /// nobody; Cursor says who it is.
+    pub fn login(self, env: &[(String, String)]) -> Option<Value> {
+        self.command()?;
+        match self {
+            Cli::Grok => grok_signed_in(env).then(|| json!({})),
+            Cli::Cursor => logged_in_env(env),
+        }
+    }
+}
+
+fn is_grok(bin: &str) -> bool {
+    static KNOWN: Mutex<Option<(String, bool)>> = Mutex::new(None);
+    let mut known = KNOWN.lock().unwrap();
+    if let Some((_, grok)) = known.as_ref().filter(|(of, _)| of == bin) {
+        return *grok;
+    }
+    let grok = Command::new(bin)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains("grok"));
+    *known = Some((bin.to_string(), grok));
+    grok
+}
+
+fn grok_signed_in(env: &[(String, String)]) -> bool {
+    let staged = env.iter().find(|(key, _)| key == "GROK_HOME");
+    let home = staged
+        .map(|(_, home)| PathBuf::from(home))
+        .or_else(|| std::env::var_os("GROK_HOME").map(PathBuf::from))
+        .or_else(|| {
+            let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+            Some(PathBuf::from(home).join(".grok"))
+        });
+    home.and_then(|home| std::fs::read(home.join("auth.json")).ok())
+        .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+        .is_some_and(|auth| auth.as_object().is_some_and(|kept| !kept.is_empty()))
+}
+
+pub fn grok_argv() -> Vec<String> {
+    vec!["agent".into(), "stdio".into()]
+}
+
+fn find(env: &str, name: &str) -> Option<String> {
+    let explicit = std::env::var(env).unwrap_or_default().trim().to_string();
+    match explicit.is_empty() {
+        true => which_on_path(name),
+        false => Some(explicit),
+    }
+}
+
+pub fn resolve_command() -> Option<String> {
+    find(BINARY_ENV, "cursor-agent")
 }
 
 /// The `about` payload: {cliVersion, userEmail, subscriptionTier, ...}.
@@ -41,11 +122,6 @@ pub fn about_env(env: &[(String, String)]) -> Option<Value> {
     serde_json::from_slice::<Value>(&out.stdout).ok()
 }
 
-/// Ambient [`about_env`] — no staged home.
-pub fn about() -> Option<Value> {
-    about_env(&[])
-}
-
 /// Some(json) when the given credential home is logged in — metadata
 /// fields for the credential.
 pub fn logged_in_env(env: &[(String, String)]) -> Option<Value> {
@@ -59,11 +135,6 @@ pub fn logged_in_env(env: &[(String, String)]) -> Option<Value> {
         "cliVersion": about.get("cliVersion").and_then(Value::as_str).unwrap_or(""),
         "subscriptionTier": about.get("subscriptionTier").and_then(Value::as_str).unwrap_or(""),
     }))
-}
-
-/// Ambient [`logged_in_env`] — no staged home.
-pub fn logged_in() -> Option<Value> {
-    logged_in_env(&[])
 }
 
 /// API key resolution order: explicit flag env > gray-managed cache > env.

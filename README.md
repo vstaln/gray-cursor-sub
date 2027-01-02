@@ -2,7 +2,11 @@
   <img src="assets/gray-logo.svg" alt="gray" width="96">
 </p>
 <h1 align="center">gray-cursor-sub</h1>
-<p align="center">Run Gray turns and tools through Cursor.</p>
+<p align="center">Run Gray turns and tools through Grok Build, which Cursor became.</p>
+
+Gray shows this plugin as **Grok Build**. Cursor and Grok Build are one product
+since November 30, 2026, so they are one entry here too. Sign in with
+`grok login`; a login in the older `cursor-agent` keeps working.
 
 ## Native Cursor SDK
 
@@ -27,31 +31,33 @@ The provider and auth method IDs are unchanged. Gray's `auto` model maps to the
 SDK's `default`. Model overrides such as `model[effort=high,fast=false]` use the
 SDK's catalog parameters and variants when available.
 
-## Cursor CLI compatibility
+## Logins
 
-The SDK documents API keys and its own sign-in store, not direct reuse of
-`cursor-agent login` credentials. Existing CLI logins (`cursor-login`) therefore
-continue to work through `cursor-agent acp`, without extracting credentials or
-requiring another sign-in. API-key setups with only the CLI installed also keep
-working, as do setups that use the existing CLI `CURSOR_API_ENDPOINT` override.
-SDK request failures are not retried through the CLI. An explicitly set SDK
-runtime location must work; it does not silently fall back when missing.
+With no accounts added, the plugin uses the computer's own logins. `grok`
+serves when it is signed in, and a `cursor-agent` from before the rename is
+listed next to it as `cursor`. Pin one with `account use`. A turn never moves
+from one of the two tools to the other by itself. A `cursor-agent` command that
+Grok Build installed is the same tool as `grok` and is not listed twice.
 
-Run `cursor-agent login` for CLI auth, and use `/cursor status` to check the
-available transport. The multi-account pool applies to CLI logins only. Each
-managed login has an isolated credential home.
+API-key setups with only the older CLI installed keep working, as do setups that
+use its `CURSOR_API_ENDPOINT` override. SDK request failures are not retried
+through the CLI. An explicitly set SDK runtime location must work; it does not
+silently fall back when missing.
+
+Use `/grok status` to check what is signed in. Each added account has its own
+credential home.
 
 ```sh
-gray cursor-sub account add <label>          # Sign in to a new home.
-gray cursor-sub account add --home <d> <l>    # Adopt an existing home.
-gray cursor-sub account list|use|remove|status
+gray cursor account add <label>          # Sign in to a new home.
+gray cursor account add --home <d> <l>    # Adopt an existing home.
+gray cursor account list|use|remove|status
 ```
 
-The pool lives in `$GRAY_HOME/cursor-sub/accounts.json`. If it is absent or
-empty, the plugin uses the ambient CLI login. The pool picks the first available
-account (`fill_first`), or the least-used account when configured with
+The pool lives in `$GRAY_HOME/cursor-sub/accounts.json`. It picks the first
+available account (`fill_first`), or the least-used one when configured with
 `least_used`. `account use` pins an account when available. A 401 or 429 can cool
-that account and move the turn to the next one; other errors do not cool it.
+that account and move the turn to the next one of the same tool; other errors do
+not cool it.
 
 ## Environment
 
@@ -60,7 +66,8 @@ that account and move the turn to the next one; other errors do not cool it.
 | `CURSOR_API_KEY` | unset | Cursor API key for `cursor-api-key`. |
 | `GRAY_CURSOR_SUB_SDK_ROOT` | Plugin directory | Directory containing `node_modules/@cursor/sdk`. |
 | `GRAY_CURSOR_SUB_NODE` | `node` on `PATH` | Node executable override. |
-| `GRAY_CURSOR_SUB_COMMAND` | `cursor-agent` on `PATH` | Cursor CLI executable override. |
+| `GRAY_GROK_SUB_COMMAND` | `grok` on `PATH` | Grok Build executable override. |
+| `GRAY_CURSOR_SUB_COMMAND` | `cursor-agent` on `PATH` | Older Cursor CLI executable override. |
 | `CURSOR_API_ENDPOINT` | unset | Custom CLI endpoint; selects CLI compatibility transport. |
 | `GRAY_CURSOR_SUB_MODE` | `agent` | `agent` or `plan`; `ask` is supported by the CLI. SDK mode always restricts execution to Gray's tools. |
 | `GRAY_CURSOR_SUB_PERMISSION` | unset | CLI only. `auto` / `auto-review` passes `--auto-review`; `full-access` / `force` passes `--force`. |
