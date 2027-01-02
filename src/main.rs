@@ -8,7 +8,10 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cursor_sub::{accounts, driver::CursorDriver, models, sdk, setup, usage};
+use cursor_sub::driver::CursorDriver;
+use cursor_sub::grok::{self, GrokDriver};
+use cursor_sub::setup::Cli;
+use cursor_sub::{accounts, models, sdk, setup, usage};
 
 const PROVIDER_ID: &str = "cursor";
 const AUTH_CLI: &str = "cursor-login";
@@ -18,16 +21,16 @@ const TOKEN_PREFIX: &str = "cursor-sub-";
 fn manifest() -> Value {
     json!({
         "name": "cursor-sub",
-        "display_name": "Cursor",
+        "display_name": "Grok Build",
         "version": env!("CARGO_PKG_VERSION"),
         "protocol": "1.2",
         "capabilities": ["provider.credentials", "host.say"],
         "providers": [{
             "id": PROVIDER_ID,
-            "name": "Cursor",
+            "name": "Grok Build",
             "auth_methods": [
                 {"id": AUTH_CLI, "kind": "oauth",
-                 "name": "Cursor CLI login",
+                 "name": "Grok Build login",
                  "operations": ["login", "refresh", "revoke", "models", "chat"]},
                 {"id": AUTH_KEY, "kind": "api_key",
                  "name": "Cursor API key (CURSOR_API_KEY)",
@@ -39,8 +42,11 @@ fn manifest() -> Value {
                 "authorization": {"kind": "bearer", "secret_name": "relay_token"},
             },
         }],
-        "commands": ["/cursor"],
-        "command_descriptions": {"/cursor": "switch to Cursor models"},
+        "commands": ["/grok", "/cursor"],
+        "command_descriptions": {
+            "/grok": "switch to Grok Build models",
+            "/cursor": "switch to Grok Build models",
+        },
     })
 }
 
@@ -86,10 +92,10 @@ fn now_secs() -> u64 {
         .unwrap_or_default()
 }
 
-/// The login that would serve turns: the pooled account's staged home
-/// when configured, else the ambient `cursor-agent` login.
+/// The login that would serve turns.
 fn login_info() -> Option<Value> {
-    setup::logged_in_env(&accounts::serving_env())
+    let account = accounts::serving().ok().flatten()?;
+    account.cli.login(&account.env)
 }
 
 fn auth_start(ops: &Ops, params: &Value) -> Result<Value, RpcError> {
@@ -111,7 +117,8 @@ fn auth_start(ops: &Ops, params: &Value) -> Result<Value, RpcError> {
             "set CURSOR_API_KEY first, or /connect with a pasted key",
         ));
     }
-    let bin = setup::resolve_command().ok_or_else(|| unavailable(setup::INSTALL_HINT))?;
+    let cli = Cli::installed().ok_or_else(|| unavailable(setup::INSTALL_HINT))?;
+    let bin = cli.command().unwrap_or_default();
     if login_info().is_some() {
         return Ok(json!({
             "operation_id": "",
@@ -121,16 +128,21 @@ fn auth_start(ops: &Ops, params: &Value) -> Result<Value, RpcError> {
             "retry_after_ms": 0,
         }));
     }
-    // cursor-agent login prints a verification URL; capture it for the host
-    // browser flow. NO_OPEN_BROWSER keeps the CLI from racing the host.
-    let mut child = Command::new(&bin)
+    let mut login = Command::new(&bin);
+    login
         .arg("login")
-        .env("NO_OPEN_BROWSER", "1")
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    match cli {
+        // grok opens the browser itself.
+        Cli::Grok => login.stdout(Stdio::null()),
+        // cursor-agent login prints a verification URL; capture it for the host
+        // browser flow. NO_OPEN_BROWSER keeps the CLI from racing the host.
+        Cli::Cursor => login.env("NO_OPEN_BROWSER", "1").stdout(Stdio::piped()),
+    };
+    let mut child = login
         .spawn()
-        .map_err(|e| unavailable(format!("cursor-agent login: {e}")))?;
+        .map_err(|e| unavailable(format!("{bin} login: {e}")))?;
     let url: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     if let Some(stdout) = child.stdout.take() {
         let url2 = url.clone();
@@ -203,7 +215,7 @@ fn auth_poll(ops: &Ops, params: &Value) -> Result<Value, RpcError> {
         Some(false) => {
             ops.lock().unwrap().remove(op_id);
             Ok(json!({"state": "failed", "error": {
-                "code": "login_failed", "message": "cursor-agent login exited without a session",
+                "code": "login_failed", "message": "the sign-in exited without a session",
                 "retryable": false, "terminal": true,
             }}))
         }
@@ -259,10 +271,11 @@ fn auth_revoke(params: &Value) -> Result<Value, RpcError> {
         .and_then(Value::as_str)
         .unwrap_or_default();
     if method == AUTH_CLI {
-        if let Some(bin) = setup::resolve_command() {
+        let account = accounts::serving().ok().flatten();
+        if let Some((bin, env)) = account.and_then(|a| Some((a.cli.command()?, a.env))) {
             let _ = Command::new(bin)
                 .arg("logout")
-                .envs(accounts::serving_env())
+                .envs(env)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -313,21 +326,20 @@ fn api_transport() -> Result<ApiTransport, RpcError> {
     }
 }
 
-fn gate_cli_auth(account: Option<&accounts::Pick>) -> Result<(), RpcError> {
-    if setup::resolve_command().is_none() {
+fn signed_in_account() -> Result<accounts::Pick, RpcError> {
+    if Cli::installed().is_none() {
         return Err(unavailable(setup::INSTALL_HINT));
     }
-    match account {
-        Some(p) if setup::logged_in_env(&accounts::home_env(&p.home)).is_none() => {
-            Err(unavailable(format!(
-                "cursor account {:?} has no login in {}",
-                p.label,
-                p.home.display()
-            )))
-        }
-        None if setup::logged_in().is_none() => Err(unavailable(setup::LOGIN_HINT)),
-        _ => Ok(()),
+    let account = accounts::serving()
+        .map_err(unavailable)?
+        .ok_or_else(|| unavailable(setup::LOGIN_HINT))?;
+    if !account.env.is_empty() && account.cli.login(&account.env).is_none() {
+        return Err(unavailable(format!(
+            "account {:?} is not logged in",
+            account.label
+        )));
     }
+    Ok(account)
 }
 
 fn provider_models(params: &Value) -> Result<Value, RpcError> {
@@ -355,15 +367,15 @@ fn provider_models(params: &Value) -> Result<Value, RpcError> {
         }
         rows
     } else {
-        let account = accounts::serving().map_err(unavailable)?;
-        gate_cli_auth(account.as_ref())?;
-        let env = account
-            .map(|p| accounts::home_env(&p.home))
-            .unwrap_or_default();
-        models::catalog(&setup::cli_env(env, None))
+        let account = signed_in_account()?;
+        let env = setup::cli_env(account.env, None);
+        match account.cli {
+            Cli::Grok => grok::catalog(&env),
+            Cli::Cursor => models::catalog(&env),
+        }
     };
     if rows.is_empty() {
-        return Err(unavailable("Cursor model discovery returned no models"));
+        return Err(unavailable("Grok Build model discovery returned no models"));
     }
     Ok(json!({
         "provider": PROVIDER_ID,
@@ -372,15 +384,21 @@ fn provider_models(params: &Value) -> Result<Value, RpcError> {
     }))
 }
 
-/// One pooled ACP session-pool per credential home (key `""` = ambient).
-fn pool_for(key: &str, env: Vec<(String, String)>) -> Arc<Pool> {
+/// One pooled ACP session-pool per account.
+fn pool_for(account: &accounts::Pick) -> Arc<Pool> {
     static POOLS: OnceLock<Mutex<HashMap<String, Arc<Pool>>>> = OnceLock::new();
     let pools = POOLS.get_or_init(|| Mutex::new(HashMap::new()));
     pools
         .lock()
         .unwrap()
-        .entry(key.to_string())
-        .or_insert_with(|| Pool::new(Arc::new(CursorDriver { env })))
+        .entry(format!("{:?} {:?}", account.cli, account.env))
+        .or_insert_with(|| {
+            let env = setup::cli_env(account.env.clone(), None);
+            match account.cli {
+                Cli::Grok => Pool::new(Arc::new(GrokDriver { env })),
+                Cli::Cursor => Pool::new(Arc::new(CursorDriver { env })),
+            }
+        })
         .clone()
 }
 
@@ -432,7 +450,7 @@ fn provider_chat(
             }
         }
     } else {
-        gate_cli_auth(accounts::serving().map_err(unavailable)?.as_ref())?;
+        signed_in_account()?;
         Arc::new(cli_subscription_turn)
     };
     let (relay_url, relay_token) =
@@ -449,10 +467,7 @@ fn cli_subscription_turn(raw: &[u8], cancel: &AtomicBool) -> Result<Vec<u8>, Str
     loop {
         let account = match accounts::pick() {
             Ok(Some(p)) => p,
-            Ok(None) => {
-                let pool = pool_for("", setup::cli_env(Vec::new(), None));
-                return session::run_turn(&pool, raw, cancel);
-            }
+            Ok(None) => return Err(setup::LOGIN_HINT.into()),
             Err(e) => {
                 return Err(if last_err.is_empty() {
                     e
@@ -466,16 +481,11 @@ fn cli_subscription_turn(raw: &[u8], cancel: &AtomicBool) -> Result<Vec<u8>, Str
             // means the bench could not persist — bail rather than
             // spin on one bad account.
             return Err(format!(
-                "cursor account {:?} failed again: {last_err}",
+                "account {:?} failed again: {last_err}",
                 account.label
             ));
         }
-        let key = account.home.to_string_lossy().into_owned();
-        let pool = pool_for(
-            &key,
-            setup::cli_env(accounts::home_env(&account.home), None),
-        );
-        match session::run_turn(&pool, raw, cancel) {
+        match session::run_turn(&pool_for(&account), raw, cancel) {
             Ok(sse) => {
                 // Account health rides the verdict: a served answer
                 // clears the slate.
@@ -497,7 +507,7 @@ fn command_run(params: &Value) -> Result<Value, RpcError> {
         .get("name")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    if name != "/cursor" {
+    if name != "/cursor" && name != "/grok" {
         return Err(RpcError::Protocol(format!("unknown command {name}")));
     }
     let argv: Vec<String> = params
@@ -513,22 +523,12 @@ fn command_run(params: &Value) -> Result<Value, RpcError> {
         "" => Ok(json!({})), // bare /cursor → provider-login shortcut
         "status" => {
             let mut text = match login_info() {
-                Some(info) => format!(
-                    "Cursor CLI: logged in as {} ({}, cli {})",
-                    info.get("email").and_then(Value::as_str).unwrap_or("?"),
-                    info.get("subscriptionTier")
-                        .and_then(Value::as_str)
-                        .unwrap_or("?"),
-                    info.get("cliVersion")
-                        .and_then(Value::as_str)
-                        .unwrap_or("?"),
-                ),
-                None => match setup::about() {
-                    Some(_) => {
-                        "Cursor CLI present but not logged in — run `cursor-agent login`".into()
-                    }
-                    None => setup::INSTALL_HINT.into(),
+                Some(info) => match info["email"].as_str() {
+                    Some(email) => format!("Grok Build: logged in as {email}"),
+                    None => "Grok Build: logged in".into(),
                 },
+                None if Cli::installed().is_some() => setup::LOGIN_HINT.into(),
+                None => setup::INSTALL_HINT.into(),
             };
             if setup::api_key().is_some() {
                 let transport: &str = match api_transport() {
@@ -549,9 +549,7 @@ fn command_run(params: &Value) -> Result<Value, RpcError> {
         "account" => Ok(json!({
             "text": accounts::command(&argv[1..], false).unwrap_or_else(|e| e),
         })),
-        _ => Err(RpcError::Protocol(
-            "usage: /cursor [status|account …]".into(),
-        )),
+        _ => Err(RpcError::Protocol("usage: /grok [status|account …]".into())),
     }
 }
 
