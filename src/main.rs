@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use cursor_sub::driver::CursorDriver;
 use cursor_sub::grok::{self, GrokDriver};
 use cursor_sub::setup::Cli;
-use cursor_sub::{accounts, models, sdk, setup, usage};
+use cursor_sub::{accounts, models, sdk, setup};
 
 const PROVIDER_ID: &str = "cursor";
 const AUTH_CLI: &str = "cursor-login";
@@ -569,7 +569,6 @@ fn dispatch(
         "provider/auth/cancel" => auth_cancel(ops, params),
         "provider/auth/refresh" => auth_refresh(params),
         "provider/auth/revoke" => auth_revoke(params),
-        "provider/usage" => usage::handle(params).map_err(unavailable),
         "provider/models" => provider_models(params),
         "provider/chat" => provider_chat(sdk_pool, intents, params),
         "command/run" => command_run(params),
