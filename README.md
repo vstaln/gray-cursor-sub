@@ -39,6 +39,10 @@ listed next to it as `cursor`. Pin one with `account use`. A turn never moves
 from one of the two tools to the other by itself. A `cursor-agent` command that
 Grok Build installed is the same tool as `grok` and is not listed twice.
 
+What is left of a plan comes from `grok usage --json`, which needs Grok Build 2
+(`grok update --channel unified`). The older `cursor-agent` names the plan but
+not what is left of it, so that login shows no usage.
+
 API-key setups with only the older CLI installed keep working, as do setups that
 use its `CURSOR_API_ENDPOINT` override. SDK request failures are not retried
 through the CLI. An explicitly set SDK runtime location must work; it does not
@@ -50,7 +54,7 @@ credential home.
 ```sh
 gray cursor account add <label>          # Sign in to a new home.
 gray cursor account add --home <d> <l>    # Adopt an existing home.
-gray cursor account list|use|remove|status
+gray cursor account list|use|remove|status|usage
 ```
 
 The pool lives in `$GRAY_HOME/cursor-sub/accounts.json`. It picks the first

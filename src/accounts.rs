@@ -31,6 +31,7 @@ use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
 use crate::setup::Cli;
 
@@ -256,12 +257,6 @@ fn env_of(cli: Cli, home: &Path) -> Vec<(String, String)> {
         Cli::Grok => vec![("GROK_HOME".into(), home.to_string_lossy().into_owned())],
         Cli::Cursor => home_env(&home),
     }
-}
-
-/// The env the serving account's probes should run under: its staged
-/// home when a pool is configured, else nothing (ambient).
-pub fn serving_env() -> Vec<(String, String)> {
-    serving().ok().flatten().map(|p| p.env).unwrap_or_default()
 }
 
 fn cooled(a: &Account, now: u64) -> bool {
@@ -668,6 +663,7 @@ cursor-sub account — multiple Grok Build logins behind one provider.
   cursor-sub account use <label>                   pin an account (use --clear to unpin)
   cursor-sub account remove [--keep] <label>       drop an account (+its managed home)
   cursor-sub account status                        which account serves now
+  cursor-sub account usage [<label>]               what is left of each plan
 The file is <gray home>/cursor-sub/accounts.json; absent or empty
 `accounts` keeps the computer's own `grok` and `cursor-agent` logins.";
 
@@ -675,12 +671,17 @@ The file is <gray home>/cursor-sub/accounts.json; absent or empty
 /// account …` (inside the sidecar — `add` can't drive a terminal login
 /// there, though `add --home` adoption still works).
 pub fn command(args: &[String], interactive: bool) -> Result<String, String> {
+    let json = args.iter().any(|a| a == "--json");
+    let plain = |a: &&String| *a != "--json" && *a != "--fresh";
+    let args: Vec<String> = args.iter().filter(plain).cloned().collect();
     match args.first().map(String::as_str) {
         Some("add") => cmd_add(&args[1..], interactive),
         Some("use") => cmd_use(&args[1..]),
         Some("remove") | Some("rm") => cmd_remove(&args[1..]),
         Some("status") => cmd_status(),
+        Some("list") if json => Ok(list_json()),
         Some("list") | None => cmd_list(),
+        Some("usage") => usage_json(args.get(1).map(String::as_str)),
         Some(other) => Err(format!("unknown account verb {other:?}\n\n{USAGE}")),
     }
 }
@@ -902,6 +903,59 @@ fn cmd_list() -> Result<String, String> {
     }
     out.push_str("`use` pins *; fill_first order is file order.");
     Ok(out)
+}
+
+fn list_json() -> String {
+    let store = load();
+    let now = now_secs();
+    let accounts = store.accounts.iter().map(|a| {
+        json!({
+            "label": a.label,
+            "email": a.email,
+            "pinned": store.selected.as_deref() == Some(a.label.as_str()),
+            "cooling": cooled(a, now),
+            "cooldown_until": a.cooldown_until,
+            "last_error": a.last_error,
+        })
+    });
+    let accounts: Vec<Value> = accounts.collect();
+    let serving = match pick_from(&store) {
+        Ok(Some(p)) => json!({"kind": "account", "label": p.label}),
+        Ok(None) => Value::Null,
+        Err(_) => json!({"kind": "cooldown"}),
+    };
+    json!({
+        "version": 1,
+        "plugin": "cursor-sub",
+        "provider": "cursor",
+        "selected": store.selected,
+        "accounts": accounts,
+        "serving": serving,
+    })
+    .to_string()
+}
+
+fn usage_json(want: Option<&str>) -> Result<String, String> {
+    let mut accounts = load().accounts;
+    accounts.retain(|a| want.is_none_or(|label| a.label == label));
+    let read = |a: &Account| {
+        let (usage, error) = match crate::usage::read(a.cli, &env_of(a.cli, &a.home)) {
+            Ok(card) => (card, Value::Null),
+            Err(e) => (Value::Null, json!(e)),
+        };
+        json!({"label": a.label, "usage": usage, "error": error})
+    };
+    let accounts: Vec<Value> = std::thread::scope(|scope| {
+        let asked: Vec<_> = accounts.iter().map(|a| scope.spawn(|| read(a))).collect();
+        asked.into_iter().filter_map(|t| t.join().ok()).collect()
+    });
+    Ok(json!({
+        "version": 1,
+        "plugin": "cursor-sub",
+        "provider": "cursor",
+        "accounts": accounts,
+    })
+    .to_string())
 }
 
 fn cmd_status() -> Result<String, String> {
